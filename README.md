@@ -1,5 +1,10 @@
 # University Cafeteria Lunch Rush (topic 10: staffing, staggered breaks, balking)
 
+**Prepared by the student:** احمد صلاح الدين القلالي  
+**Student ID:** 3167062  
+**University:** جامعة الرفاق الاهلية  
+**Department:** علوم حاسوب
+
 A discrete-event simulation that finds the fewest cafeteria staff needed at
 lunch, and checks whether staggering the class breaks can replace hiring.
 
