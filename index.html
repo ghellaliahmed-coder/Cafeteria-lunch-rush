@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cafeteria lunch rush</title>
+<style>
+  :root { --ink:#20303c; --wall:#dfeeea; --paper:#fff; --board:#23493f;
+          --chalk:#f4f7ee; --tray:#ef7b45; --ok:#2f9e5b; --bad:#d64545; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--wall); color:var(--ink);
+         font:16px/1.4 "Trebuchet MS","Segoe UI",sans-serif; }
+  main { max-width:1100px; margin:auto; padding:16px; }
+  h1 { margin:0; font-size:1.8rem; }
+  .top { display:flex; justify-content:space-between; align-items:end; gap:12px; flex-wrap:wrap; }
+  #clock { font-size:2.4rem; font-weight:bold; font-variant-numeric:tabular-nums; }
+  .controls { display:flex; flex-wrap:wrap; gap:18px; align-items:center; margin:12px 0; }
+  label { display:flex; gap:8px; align-items:center; }
+  output { font-weight:bold; min-width:1.5em; }
+  input[type=range] { width:130px; accent-color:var(--tray); }
+  button,select { font:inherit; padding:7px 14px; border-radius:8px; border:2px solid var(--ink);
+                  background:var(--paper); color:var(--ink); cursor:pointer; }
+  button.main { background:var(--tray); font-weight:bold; }
+  button:focus-visible,select:focus-visible,input:focus-visible { outline:3px solid var(--tray); outline-offset:2px; }
+  canvas { width:100%; display:block; border-radius:14px; }
+  #floor { background:var(--paper); border:3px solid var(--ink); }
+  #timeline { margin-top:10px; background:var(--paper); cursor:pointer; }
+  .board { margin-top:12px; background:var(--board); color:var(--chalk); border:8px solid #9a6b43;
+           border-radius:10px; padding:12px 16px; display:grid; gap:10px;
+           grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); }
+  .board b { display:block; font-size:1.7rem; font-variant-numeric:tabular-nums; }
+  #verdict { margin-top:12px; padding:12px 16px; border-radius:10px; color:#fff; font-weight:bold; background:var(--ink); }
+  #verdict.ok { background:var(--ok); } #verdict.bad { background:var(--bad); }
+</style>
+</head>
+<body>
+<main>
+  <div class="top">
+    <div>
+      <h1>Cafeteria lunch rush</h1>
+      <div>Fewest staff: nobody waits too long, and few give up and leave.</div>
+    </div>
+    <div id="clock">11:30</div>
+  </div>
+  <div class="controls">
+    <label>Food stations <input id="s" type="range" min="3" max="12" value="5"><output id="sOut">5</output></label>
+    <label>Cashiers <input id="c" type="range" min="2" max="8" value="3"><output id="cOut">3</output></label>
+    <label><input id="stagger" type="checkbox"> Staggered breaks</label>
+    <label>Leave if queue reaches <select id="limit">
+      <option value="10">10</option><option value="15" selected>15</option>
+      <option value="20">20</option><option value="1000000000">never leave</option>
+    </select></label>
+    <label>Speed <select id="speed">
+      <option value="1">slow</option><option value="3" selected>normal</option><option value="8">fast</option>
+    </select></label>
+    <button id="play" class="main">Pause</button>
+    <button id="restart">Restart</button>
+    <button id="day">New day</button>
+  </div>
+  <canvas id="floor" width="1000" height="500" role="img" aria-label="Animated cafeteria with two queues"></canvas>
+  <canvas id="timeline" width="1000" height="90" role="img" aria-label="Arrival rate over lunch; click to jump"></canvas>
+  <div class="board">
+    <div>Waiting for food<b id="qf">0</b></div>
+    <div>Waiting to pay<b id="qp">0</b></div>
+    <div>Students served<b id="done">0</b></div>
+    <div>Left without food<b id="lost">0</b></div>
+    <div>Average wait today<b id="avg">0.0 min</b></div>
+  </div>
+  <div id="verdict" aria-live="polite">Loading the simulation…</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const floor = $("floor").getContext("2d"), line = $("timeline").getContext("2d");
+const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+let data = null, t = 0, playing = true, seed = 1, last = null, request = 0;
+let pos = new Map();                       // student index -> drawn position
+
+async function load() {
+  const mine = ++request;
+  const s = $("s").value, c = $("c").value;
+  const stagger = Number($("stagger").checked), limit = $("limit").value;
+  $("verdict").className = ""; $("verdict").textContent = "Running 30 simulated days…";
+  try {
+    const res = await fetch(`/run?s=${s}&c=${c}&seed=${seed}&stagger=${stagger}&limit=${limit}`);
+    if (!res.ok) throw new Error(res.status);
+    const json = await res.json();
+    if (mine !== request) return;          // an older answer arrived late
+    data = json; t = 0; pos.clear(); verdict();
+  } catch (e) {
+    $("verdict").className = "bad";
+    $("verdict").textContent = "Can't reach the model. Run: python app.py, then open http://127.0.0.1:8000";
+  }
+}
+
+function verdict() {
+  const { meets, worst_wait:[w, wh], lost_pct:[l, lh] } = data.summary;
+  $("verdict").className = meets ? "ok" : "bad";
+  $("verdict").textContent =
+    `${meets ? "😋 Target met" : "😤 Target missed"} with ${data.stations + data.tills} staff: ` +
+    `worst half-hour wait ${w.toFixed(1)} ± ${wh.toFixed(1)} min (limit ${data.target}), ` +
+    `${l.toFixed(1)} ± ${lh.toFixed(1)}% leave (limit ${data.max_lost}%). ${data.reps} days, 95% CI.`;
+}
+
+const hhmm = m => { const x = 690 + Math.floor(m);
+  return `${Math.floor(x / 60)}:${String(x % 60).padStart(2, "0")}`; };
+const spread = (i, n, from, to) => from + (to - from) * (i + 0.5) / n;
+const snake = (k, perRow, x0, dx, y0) => {
+  const row = Math.floor(k / perRow), col = k % perRow;
+  return [x0 + dx * (row % 2 ? perRow - 1 - col : col), y0 + row * 34];
+};
+
+function face(x, y, waited) {
+  const mood = waited < 2 ? 0 : waited < data.target ? 1 : 2;
+  floor.fillStyle = ["#7fce8f", "#ffd25e", "#f27063"][mood];
+  floor.beginPath(); floor.arc(x, y, 12, 0, 7); floor.fill();
+  floor.fillStyle = "#20303c";
+  floor.fillRect(x - 5, y - 4, 3, 3); floor.fillRect(x + 2, y - 4, 3, 3);
+  floor.strokeStyle = "#20303c"; floor.lineWidth = 1.6; floor.beginPath();
+  if (mood === 0) floor.arc(x, y + 1, 5, 0.3, 2.8);
+  else if (mood === 1) { floor.moveTo(x - 4, y + 5); floor.lineTo(x + 4, y + 5); }
+  else floor.arc(x, y + 8, 5, 3.6, 5.8);
+  floor.stroke();
+}
+
+function counter(x, y, w, color, icon, busy) {
+  floor.fillStyle = color; floor.fillRect(x - w / 2, y, w, 30);
+  floor.font = "24px sans-serif"; floor.textAlign = "center";
+  floor.fillText(icon, x, y - 8);
+  floor.fillStyle = busy ? "#fff" : "#ffffff99"; floor.font = "bold 12px sans-serif";
+  floor.fillText(busy ? "busy" : "free", x, y + 20);
+}
+
+function draw(dt) {
+  const { students, stations, tills } = data;
+  const goals = [], busyF = new Set(), busyT = new Set();
+  let qf = 0, qp = 0, done = 0, lost = 0, sum = 0;
+  students.forEach(([a, fs, fe, ps, pe, st, till, balked], i) => {
+    if (t < a) return;
+    if (balked) { lost++;                  // walks in, sees the line, walks out
+      if (t < a + 2.5) goals.push([i, t < a + 1 ? [200, 440] : [40, 470], data.target]);
+      return; }
+    if (t >= pe) { done++; sum += (fs - a) + (ps - fe);
+      if (t < pe + 1.5) goals.push([i, [975, 470], (fs - a) + (ps - fe)]); return; }
+    if (t < fs) goals.push([i, snake(qf++, 17, 50, 32, 190), t - a]);
+    else if (t < fe) { busyF.add(st); goals.push([i, [spread(st, stations, 30, 590), 135], fs - a]); }
+    else if (t < ps) goals.push([i, null, (fs - a) + (t - fe), qp++, fe]);
+    else { busyT.add(till); goals.push([i, [spread(till, tills, 640, 970), 135], (fs - a) + (ps - fe)]); }
+  });
+  // the pay queue is ordered by when students finished at the food counter
+  goals.filter(g => g[1] === null).sort((p, q) => p[4] - q[4])
+       .forEach((g, k) => g[1] = snake(k, 10, 660, 32, 190));
+
+  floor.clearRect(0, 0, 1000, 500);
+  for (let i = 0; i < stations; i++)
+    counter(spread(i, stations, 30, 590), 70, Math.min(60, 480 / stations), "#ef7b45",
+            ["🍝", "🍗", "🥗", "🍲", "🥪", "🍛"][i % 6], busyF.has(i));
+  for (let i = 0; i < tills; i++)
+    counter(spread(i, tills, 640, 970), 70, Math.min(56, 290 / tills), "#2f6f8f", "💳", busyT.has(i));
+  floor.strokeStyle = "#20303c33"; floor.lineWidth = 2; floor.setLineDash([6, 8]);
+  floor.beginPath(); floor.moveTo(615, 20); floor.lineTo(615, 480); floor.stroke(); floor.setLineDash([]);
+  floor.fillStyle = "#20303c"; floor.font = "bold 16px sans-serif"; floor.textAlign = "left";
+  floor.fillText("Food stations", 20, 24); floor.fillText("Cashiers", 635, 24);
+  floor.textAlign = "right"; floor.fillText("Exit 🚪", 985, 492);
+  floor.textAlign = "left"; floor.fillText("🚪 Door", 12, 492);
+
+  const ease = calm ? 1 : Math.min(1, dt * 9);
+  let hidden = 0;
+  for (const [i, [gx, gy], waited] of goals) {
+    if (gy > 450 && gx !== 975 && gx !== 40) { hidden++; continue; }
+    const p = pos.get(i) || [40, 470];
+    p[0] += (gx - p[0]) * ease; p[1] += (gy - p[1]) * ease;
+    pos.set(i, p); face(p[0], p[1], waited);
+  }
+  if (hidden) { floor.fillStyle = "#d64545"; floor.textAlign = "center";
+    floor.fillText(`+${hidden} more students in line`, 320, 492); }
+
+  $("clock").textContent = hhmm(t);
+  $("qf").textContent = qf; $("qp").textContent = qp; $("done").textContent = done;
+  $("lost").textContent = lost;
+  $("avg").textContent = `${(done ? sum / done : 0).toFixed(1)} min`;
+  drawTimeline();
+}
+
+const dayEnd = () => data.students.reduce(
+  (m, s) => Math.max(m, s[7] ? s[0] + 2.5 : s[4]), data.close) + 1.5;
+
+function drawTimeline() {
+  const x = m => m / dayEnd() * 1000, max = Math.max(...data.arrivals.map(a => a[2]));
+  line.clearRect(0, 0, 1000, 90);
+  for (const [a, b, rate] of data.arrivals) {
+    const h = rate / max * 55, peak = rate === max;
+    line.fillStyle = peak ? "#ef7b45" : "#9fc5bd";
+    line.fillRect(x(a) + 1, 70 - h, x(b) - x(a) - 2, h);
+    line.fillStyle = "#20303c"; line.font = "13px sans-serif"; line.textAlign = "center";
+    line.fillText(`${rate}/min`, (x(a) + x(b)) / 2, 66 - h);
+    line.fillText(hhmm(a), x(a) + 20, 86);
+  }
+  line.fillText("14:00", x(data.close), 86);
+  line.fillStyle = "#20303c"; line.fillRect(x(t) - 1.5, 0, 3, 72);
+}
+
+function frame(now) {
+  const dt = Math.min(0.1, (now - (last ?? now)) / 1000); last = now;
+  if (data) {
+    if (playing) t = Math.min(dayEnd(), t + dt * $("speed").value);
+    draw(dt);
+  }
+  requestAnimationFrame(frame);
+}
+
+$("stagger").onchange = $("limit").onchange = load;
+for (const id of ["s", "c"]) {
+  $(id).oninput = () => $(id + "Out").textContent = $(id).value;
+  $(id).onchange = load;
+}
+$("play").onclick = () => { playing = !playing; $("play").textContent = playing ? "Pause" : "Play"; };
+$("restart").onclick = () => { t = 0; pos.clear(); };
+$("day").onclick = () => { seed++; load(); };
+$("timeline").onclick = e => {
+  if (!data) return;
+  const r = e.target.getBoundingClientRect();
+  t = (e.clientX - r.left) / r.width * dayEnd(); pos.clear();
+};
+load(); requestAnimationFrame(frame);
+</script>
+</body>
+</html>
